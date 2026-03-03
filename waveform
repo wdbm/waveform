@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+
+"""
+################################################################################
+#                                                                              #
+# waveform                                                                     #
+#                                                                              #
+################################################################################
+#                                                                              #
+# LICENCE INFORMATION                                                          #
+#                                                                              #
+# This program makes simple waveform images of sound files.                    #
+#                                                                              #
+# copyright (C) 2026 William Breaden Madden                                    #
+#                                                                              #
+# This software is released under the terms of the GNU General Public License  #
+# version 3 (GPLv3).                                                           #
+#                                                                              #
+# This program is free software: you can redistribute it and/or modify it      #
+# under the terms of the GNU General Public License as published by the Free   #
+# Software Foundation, either version 3 of the License, or (at your option)    #
+# any later version.                                                           #
+#                                                                              #
+# This program is distributed in the hope that it will be useful, but WITHOUT  #
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or        #
+# FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for     #
+# more details.                                                                #
+#                                                                              #
+# For a copy of the GNU General Public License, see                            #
+# <http://www.gnu.org/licenses>.                                               #
+#                                                                              #
+################################################################################
+
+Usage:
+    waveforms [options]
+
+Options:
+    --file=PATH           Process only one specified sound file.
+    --width=INT           Output image width in pixels        [default: 1600]
+    --height=INT          Output image height in pixels       [default: 420]
+    --dpi=INT             Matplotlib DPI for the saved image  [default: 100]
+    --block-frames=INT    Frames per read block for streaming [default: 262144]
+    --exts=LIST           Comma-separated extensions for batch mode
+                          [default: .wav, .wave, .flac, .ogg, .aif, .aiff, .mp3, .m4a, .aac]
+    --overwrite           Overwrite existing output files.
+    --verbose             Display progress.
+    -h, --help            Display this message.
+    --version             Display version.
+
+Dependencies:
+    pip install docopt matplotlib numpy soundfile
+"""
+
+from __future__ import annotations
+
+from docopt import docopt
+from pathlib import Path
+import sys
+from typing import Tuple
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import soundfile as sf
+
+__VERSION__ = "2026-03-03T1625Z"
+
+
+def parse_positive_int(value: str, name: str) -> int:
+    """
+    Parse a positive integer option.
+    """
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise SystemExit(f"Invalid {name}: {value!r}") from exc
+    if parsed <= 0:
+        raise SystemExit(f"{name} must be > 0, got {parsed}")
+    return parsed
+
+
+def choose_time_units(duration_seconds: float) -> Tuple[float, str]:
+    """
+    Select appropriate time units and create a label for them, and
+    return (scale, label) such that x_values = seconds * scale.
+    """
+    if duration_seconds < 1.0:
+        return 1000.0, "Time (ms)"
+    if duration_seconds < 120.0:
+        return 1.0, "Time (s)"
+    if duration_seconds < 7200.0:
+        return 1.0 / 60.0, "Time (minutes)"
+    return 1.0 / 3600.0, "Time (h)"
+
+
+def default_output_path(sound_path: Path) -> Path:
+    """
+    Return the default output path for a sound file.
+    """
+    return sound_path.with_name(f"{sound_path.stem}_waveform.png")
+
+
+def find_sound_files(cwd: Path, extensions_csv: str) -> list[Path]:
+    """
+    Find sound files at the current working directory.
+    """
+    exts = {
+        ext.strip().lower()
+        for ext in extensions_csv.split(",")
+        if ext.strip()
+    }
+    files = [
+        path for path in cwd.iterdir()
+        if path.is_file() and path.suffix.lower() in exts
+    ]
+    files.sort(key=lambda item: item.name.lower())
+    return files
+
+
+def update_min_max_for_block(
+    mins:         np.ndarray,
+    maxs:         np.ndarray,
+    mono:         np.ndarray,
+    start_frame:  int,
+    total_frames: int,
+    ) -> None:
+    """
+    Update per-column min/max using one sound block. Each frame is
+    mapped to one x-axis pixel column. This is faster and keeps memory
+    use lower because the full decoded file is not stored.
+    """
+    if mono.size == 0:
+        return
+
+    width = mins.size
+    frame_indices = np.arange(start_frame, start_frame + mono.size, dtype=np.int64)
+    bin_indices = (frame_indices * width) // total_frames
+    np.minimum.at(mins, bin_indices, mono)
+    np.maximum.at(maxs, bin_indices, mono)
+
+
+def compute_waveform_envelope(
+    sound_path:   Path,
+    width:        int,
+    block_frames: int,
+    ) -> Tuple[np.ndarray, np.ndarray, int, float]:
+    """
+    Stream sound and compute min/max envelope per image column, and
+    return (mins, maxs, samplerate, duration_seconds).
+    """
+    info         = sf.info(str(sound_path))
+    total_frames = int(info.frames)
+    samplerate   = int(info.samplerate)
+
+    if total_frames <= 0 or samplerate <= 0:
+        raise ValueError("Audio file appears to contain no samples")
+
+    mins = np.full(width, np.inf, dtype=np.float32)
+    maxs = np.full(width, -np.inf, dtype=np.float32)
+
+    with sf.SoundFile(str(sound_path), mode="r") as handle:
+        start_frame = 0
+        while True:
+            block = handle.read(
+                frames=block_frames,
+                dtype="float32",
+                always_2d=True,
+            )
+            if block.size == 0:
+                break
+
+            # mono mix for speed and visual simplicity
+            mono = block.mean(axis=1, dtype=np.float32)
+            update_min_max_for_block(
+                mins=mins,
+                maxs=maxs,
+                mono=mono,
+                start_frame=start_frame,
+                total_frames=total_frames,
+            )
+            start_frame += mono.size
+
+    # fill columns that received no samples (e.g. for short files)
+    untouched = ~np.isfinite(mins) | ~np.isfinite(maxs)
+    if np.any(untouched):
+        mins[untouched] = 0.0
+        maxs[untouched] = 0.0
+
+    duration_seconds = total_frames / float(samplerate)
+    return mins, maxs, samplerate, duration_seconds
+
+
+def save_waveform_plot(
+    sound_path: Path,
+    output_path: Path,
+    mins: np.ndarray,
+    maxs: np.ndarray,
+    duration_seconds: float,
+    width_px: int,
+    height_px: int,
+    dpi: int,
+    ) -> None:
+    """
+    Render and save the waveform image.
+    """
+    scale, xlabel = choose_time_units(duration_seconds)
+    n             = mins.size
+    x_seconds     = (np.arange(n, dtype=np.float64) + 0.5) * (duration_seconds / n)
+    x_display     = x_seconds * scale
+
+    fig = plt.figure(figsize=(width_px / dpi, height_px / dpi), dpi=dpi)
+    ax = fig.add_subplot(1, 1, 1)
+
+    ax.fill_between(x_display, mins, maxs)
+    ax.set_xlim(0.0, max(duration_seconds * scale, 1e-12))
+    ax.set_ylim(-1.05, 1.05)
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel("Amplitude")
+    ax.set_title(sound_path.name)
+    ax.grid(True, alpha=0.25)
+    fig.tight_layout()
+    fig.savefig(str(output_path))
+    plt.close(fig)
+
+
+def process_file(
+    sound_path: Path,
+    width: int,
+    height: int,
+    dpi: int,
+    block_frames: int,
+    overwrite: bool,
+    verbose: bool,
+    ) -> tuple[bool, str]:
+    """
+    Process one file and return (success, message).
+    """
+    if not sound_path.exists():
+        return False, f"Missing file: {sound_path}"
+    if not sound_path.is_file():
+        return False, f"Not a regular file: {sound_path}"
+
+    output_path = default_output_path(sound_path)
+    if output_path.exists() and not overwrite:
+        return True, f"Skipped (exists): {output_path.name}"
+
+    try:
+        mins, maxs, _samplerate, duration_seconds = compute_waveform_envelope(
+            sound_path=sound_path,
+            width=width,
+            block_frames=block_frames,
+        )
+        save_waveform_plot(
+            sound_path=sound_path,
+            output_path=output_path,
+            mins=mins,
+            maxs=maxs,
+            duration_seconds=duration_seconds,
+            width_px=width,
+            height_px=height,
+            dpi=dpi,
+        )
+    except Exception as exc:
+        return False, f"Failed: {sound_path.name} ({exc})"
+
+    if verbose:
+        return True, f"OK: {sound_path.name} -> {output_path.name}"
+    return True, output_path.name
+
+
+def main() -> int:
+    options = docopt(__doc__, version=__VERSION__)
+
+    width        = parse_positive_int(options["--width"], "--width")
+    height       = parse_positive_int(options["--height"], "--height")
+    dpi          = parse_positive_int(options["--dpi"], "--dpi")
+    block_frames = parse_positive_int(options["--block-frames"], "--block-frames")
+    overwrite    = bool(options["--overwrite"])
+    verbose      = bool(options["--verbose"])
+
+    file_option = options["--file"]
+
+    if file_option:
+        files = [Path(file_option).expanduser()]
+    else:
+        files = find_sound_files(Path.cwd(), options["--exts"])
+
+    if not files:
+        print("No matching sound files found.", file=sys.stderr)
+        return 1
+
+    successes = 0
+    failures  = 0
+
+    for sound_path in files:
+        ok, message = process_file(
+            sound_path=sound_path,
+            width=width,
+            height=height,
+            dpi=dpi,
+            block_frames=block_frames,
+            overwrite=overwrite,
+            verbose=verbose,
+        )
+        if ok:
+            successes += 1
+            print(message)
+        else:
+            failures += 1
+            print(message, file=sys.stderr)
+
+    if verbose:
+        print(f"Done. Successes: {successes}, failures: {failures}")
+
+    return 0 if successes > 0 and failures == 0 else (0 if successes > 0 else 1)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
